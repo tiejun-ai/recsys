@@ -134,6 +134,23 @@ class Impressions:
         return tuple(torch.from_numpy(a) for a in (ids, history, dense, self.watch_seconds[rows]))
 
 
+# Earlier video IDs -> shared video embedding -> masked mean ----+
+# Candidate video ID -> shared video embedding ------------------+
+# User ID and activity -> separate embeddings -------------------+
+# Normalized counts, tenure, duration and multi-hot tags --------+
+#                                                                v
+#                                                           concatenate
+#                                                                |
+#                                                                v
+#                                             MLP (128 -> 64 -> 1) + softplus
+#                                                                |
+#                                                                v
+#                                              predicted watch time (seconds)
+#
+# History uses the most recent strictly earlier impressions (up to 50 by
+# default). Mean pooling weights known videos equally and returns zero for
+# an empty history. Training compares the score with logged watch seconds
+# using Smooth L1 loss.
 class WatchTimeRanker(nn.Module):
     def __init__(self, data, dim=32):
         super().__init__()
