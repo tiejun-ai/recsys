@@ -125,8 +125,8 @@ def evaluate(model, loader, device):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(model_factory=CTR, *, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--data-dir', type=Path, required=True)
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--batch-size', type=int, default=1024)
@@ -143,7 +143,7 @@ def main():
     train_loader = DataLoader(features.transform(train), args.batch_size, shuffle=True)
     test_loader = DataLoader(features.transform(test), args.batch_size)
     print(f'{device}: {len(train)} train / {len(test)} test impressions')
-    model = CTR([len(features.vocabs[col]) + 1 for col in SPARSE]).to(device)
+    model = model_factory([len(features.vocabs[col]) + 1 for col in SPARSE]).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     loss_fn = nn.BCEWithLogitsLoss()
     for epoch in range(args.epochs):
