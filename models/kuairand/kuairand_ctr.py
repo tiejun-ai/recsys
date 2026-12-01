@@ -4,6 +4,7 @@ pip install torch pandas numpy scikit-learn
 python kuairand_ctr.py --data-dir /path/to/KuaiRand-Pure/data
 Uses all standard impressions (including non-clicks), without negative sampling.
 is_click also denotes valid play in KuaiRand's single-column interface.
+See README.md for feature definitions, data files, and evaluation limitations.
 """
 import argparse
 from pathlib import Path
@@ -16,18 +17,37 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 
-SPARSE = ['user_id', 'video_id', 'tab', 'author_id', 'video_type', 'music_id']
-DENSE = ['duration_ms', 'server_width', 'server_height']
+# Identity captures preferences; user/video attributes help generalize across IDs.
+# Numeric category codes (including onehot_feat*) are embedded, never z-scored.
+USER_SPARSE = ['user_active_degree', 'is_lowactive_period', 'is_live_streamer',
+               'is_video_author'] + [f'onehot_feat{i}' for i in range(18)]
+USER_DENSE = ['follow_user_num', 'fans_user_num', 'friend_user_num', 'register_days']
+VIDEO_SPARSE = ['author_id', 'video_type', 'upload_type', 'music_id', 'music_type']
+VIDEO_DENSE = ['server_width', 'server_height']
+# Context models where/when an impression occurs; age models content freshness.
+SPARSE = ['user_id', 'video_id', 'tab', 'hour', 'day_of_week'] + USER_SPARSE + VIDEO_SPARSE
+DENSE = USER_DENSE + ['duration_ms', 'video_age_days'] + VIDEO_DENSE
 
 
 def load_frame(root, period):
     frame = pd.read_csv(root / f'log_standard_{period}_pure.csv',
-                        usecols=['user_id', 'video_id', 'tab', 'duration_ms', 'is_click'])
+                        usecols=['user_id', 'video_id', 'tab', 'time_ms',
+                                 'duration_ms', 'is_click'])
+    users = pd.read_csv(root / 'user_features_pure.csv',
+                        usecols=['user_id'] + USER_SPARSE + USER_DENSE)
     videos = pd.read_csv(root / 'video_features_basic_pure.csv',
-                         usecols=['video_id', 'author_id', 'video_type', 'music_id',
-                                  'server_width', 'server_height'])
-    # Keep impressions whose video metadata is missing; impute during encoding.
+                         usecols=['video_id', 'upload_dt'] + VIDEO_SPARSE + VIDEO_DENSE)
+    # Left joins preserve impressions with missing metadata; validate unique keys.
+    frame = frame.merge(users, on='user_id', how='left', validate='many_to_one')
     frame = frame.merge(videos, on='video_id', how='left', validate='many_to_one')
+    # Kuaishou's calendar context uses China time. UTC timestamps are absolute.
+    event_time = pd.to_datetime(frame.time_ms, unit='ms', utc=True, errors='coerce')
+    event_time = event_time.dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
+    frame['hour'] = event_time.dt.hour
+    frame['day_of_week'] = event_time.dt.dayofweek  # Monday=0, Sunday=6
+    upload_date = pd.to_datetime(frame.upload_dt, errors='coerce')
+    frame['video_age_days'] = (event_time.dt.normalize() - upload_date).dt.days
+    # Negative ages are invalid/missing and are imputed by Features.dense().
     if frame.empty or not frame.is_click.isin([0, 1]).all():
         raise ValueError('Expected nonempty logs with binary is_click labels')
     return frame
@@ -35,6 +55,14 @@ def load_frame(root, period):
 
 class Features:
     """Fit vocabularies and log1p/z-score statistics on training rows only."""
+
+    @staticmethod
+    def categorical(frame, col):
+        values = frame[col]
+        # KuaiRand uses negative category sentinels; preserve valid category 0.
+        if pd.api.types.is_numeric_dtype(values):
+            values = values.where(np.isfinite(values) & (values >= 0))
+        return values
 
     @staticmethod
     def dense(frame):
@@ -45,7 +73,8 @@ class Features:
 
     def fit(self, frame):
         self.vocabs = {
-            col: {value: i + 1 for i, value in enumerate(frame[col].dropna().unique())}
+            col: {value: i + 1 for i, value in
+                  enumerate(self.categorical(frame, col).dropna().unique())}
             for col in SPARSE
         }
         values = self.dense(frame)
@@ -56,7 +85,7 @@ class Features:
     def transform(self, frame):
         # Index 0 is shared by missing and unseen categories; its embedding is zero.
         sparse = np.column_stack([
-            frame[col].map(self.vocabs[col]).fillna(0).to_numpy(dtype=np.int64)
+            self.categorical(frame, col).map(self.vocabs[col]).fillna(0).to_numpy(dtype=np.int64)
             for col in SPARSE
         ])
         dense = ((self.dense(frame).fillna(self.mean) - self.mean) / self.std)
